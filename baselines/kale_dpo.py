@@ -18,13 +18,6 @@ Paths default to the layout the Colab notebooks build:
   data/ArtCap/images/<filename>                                     images
   --judgments / --pairs                                              our judge files (train/val split)
 
-DPO details:
-  - log p(caption | painting) is the sum of token log-probs from KALE's text decoder, tokenised
-    exactly as in KALE's training loop (caption + '[SEP]', BERT tokenizer, max 60 tokens).
-  - loss = -log sigmoid(beta * [(pi_c - ref_c) - (pi_r - ref_r)])  (Rafailov et al., 2023).
-  - Dropout is off for both policy and reference (TRL's default), and images use KALE's
-    deterministic test transform, so the policy and the precomputed reference see identical inputs.
-  - By default only the text decoder trains. The image encoder is frozen, as in our Qwen LoRA runs.
 """
 import argparse
 import contextlib
@@ -46,14 +39,14 @@ from torchvision.transforms import InterpolationMode
 sys.path.insert(0, os.getcwd())  # KALE's packages (models/, dataset/) live in the working directory
 
 
-# ---------------------------------------------------------------- data
+# data
 
 def image_id(filename):
     return os.path.splitext(os.path.basename(filename))[0]
 
 
+# KALE-format entries [filename, [5 captions]] for 'train', 'val' (our 90/10 split) or 'test'
 def load_split_entries(split, args):
-    """KALE-format entries [filename, [5 captions]] for 'train', 'val' (our 90/10 split) or 'test'."""
     if split == 'test':
         return json.load(open(os.path.join(args.ann_dir, 'artcap_test.json')))
     split_of = {}
@@ -66,8 +59,8 @@ def load_split_entries(split, args):
     return out
 
 
+# KALE's evaluation transform (dataset/__init__.py), also used for DPO so policy and reference match
 def test_transform(res):
-    # KALE's evaluation transform (dataset/__init__.py), also used for DPO so policy and reference match
     return transforms.Compose([
         transforms.Resize((res, res), interpolation=InterpolationMode.BICUBIC),
         transforms.ToTensor(),
@@ -117,7 +110,7 @@ def load_pairs(args, split):
     return pairs, file_of
 
 
-# ---------------------------------------------------------------- model
+# model
 
 def build_model(args, device):
     from models.model_caption import MPLUG
@@ -130,6 +123,7 @@ def build_model(args, device):
     tok = BertTokenizer.from_pretrained('bert-base-uncased')
     model = MPLUG(config=config, tokenizer=tok)
 
+    # load checkpoint
     ck = torch.load(args.checkpoint, map_location='cpu')
     sd = ck['model'] if 'model' in ck else ck
     msg = model.load_state_dict(sd, strict=False)
@@ -149,8 +143,8 @@ def autocast(args):
     return contextlib.nullcontext()
 
 
+# runs the image encoder the same way KALE's forward does (models/model_caption.py)
 def encode_images(model, image):
-    """Image features exactly as MPLUG.forward computes them (KALE's models/model_caption.py)."""
     image = image.to(dtype=next(model.parameters()).dtype)
     grad = torch.is_grad_enabled() and any(p.requires_grad for p in model.visual_encoder.parameters())
     emb = model.visual_encoder.visual(image, skip_last_layer=True, use_checkpoint=grad and model.use_checkpoint)
@@ -159,17 +153,18 @@ def encode_images(model, image):
     return emb, torch.ones(emb.shape[:-1], dtype=torch.long, device=emb.device)
 
 
+# KALE's training loop: caption + eos, tokenised to the longest in the batch, max 60 tokens
 def tokenize(tok, captions, config, device, max_len=60):
-    # KALE's training loop: caption + eos, tokenised to the longest in the batch, max 60 tokens
     text = [c.lower() + config['eos'] for c in captions]
     return tok(text, padding='longest', truncation=True, max_length=max_len, return_tensors='pt').to(device)
 
 
+# sum of log p(token) over each caption to get log p(caption | painting)
+# skips [CLS] and padding, so it covers the same tokens as KALE's training loss
 def seq_logps(model, emb, atts, enc):
-    """Sum of log p(token) over each caption: the same tokens KALE's training loss covers."""
     logits = model.text_decoder(enc.input_ids, attention_mask=enc.attention_mask,
                                 encoder_hidden_states=emb, encoder_attention_mask=atts,
-                                return_logits=True)                 # (B, L-1, V), already shifted
+                                return_logits=True)
     labels = enc.input_ids[:, 1:]
     mask = enc.attention_mask[:, 1:].float()
     lp = torch.log_softmax(logits.float(), dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
@@ -188,11 +183,11 @@ def pair_logps(model, tok, config, image, chosen, rejected, args, device):
     return pc, pr
 
 
-# ---------------------------------------------------------------- captions and scores
+# captions and scores
 
+# beam-search captioning, decoded as in KALE's evaluation
 @torch.no_grad()
 def generate_captions(model, tok, loader, device):
-    """Beam-search captions, decoded as in KALE's evaluation(). Runs in fp32 like KALE."""
     model.eval()
     out = []
     for image, fns, golds in loader:
@@ -203,17 +198,14 @@ def generate_captions(model, tok, loader, device):
     return out
 
 
+# % of captions that are unique, which detects a collapsed model
 def distinct_pct(results):
-    """% of captions that differ from every other caption in the set (case/whitespace ignored).
-    A model that ignores the image writes the same sentence for everything and scores ~0%."""
     caps = [' '.join(str(r['pred_caption']).lower().split()) for r in results]
     return round(100 * len(set(caps)) / len(caps), 1)
 
 
+# silence Java logging so pycocoevalcap's tokenizer stays aligned, then check it
 def check_java_scoring():
-    """pycocoevalcap's tokenizer (and METEOR) read Java's stdout line by line and match lines to captions
-    by position. On Colab the JVM prints a warning line to stdout, which shifted every caption onto the
-    next painting's references (scores looked like random pairing). Silence JVM logging, then verify."""
     os.environ['JAVA_TOOL_OPTIONS'] = '-XX:+IgnoreUnrecognizedVMOptions -XX:-UseContainerSupport -Xlog:all=off'
     from pycocoevalcap.tokenizer.ptbtokenizer import PTBTokenizer
     got = PTBTokenizer().tokenize({0: [{'caption': 'A cat, sitting.'}], 1: [{'caption': 'two dogs'}],
@@ -224,9 +216,8 @@ def check_java_scoring():
                            'Scores would compare captions with the wrong references.')
 
 
+# BLEU, ROUGE-L, CIDEr, length and distinct % with pycocoevalcap (same pipeline as helpers/metrics.py)
 def score(results):
-    """BLEU-1..4, ROUGE-L, CIDEr x100 with pycocoevalcap (same pipeline as helpers/metrics.py).
-    METEOR is left to the notebook / helpers/metrics.py; it is not needed to pick an epoch."""
     from pycocoevalcap.tokenizer.ptbtokenizer import PTBTokenizer
     from pycocoevalcap.bleu.bleu import Bleu
     from pycocoevalcap.rouge.rouge import Rouge
@@ -253,8 +244,9 @@ def painting_loader(split, args, config, limit=None):
                       shuffle=False, num_workers=args.workers, collate_fn=collate)
 
 
-# ---------------------------------------------------------------- commands
+# commands
 
+# caption a split and score it
 def cmd_generate(args, device):
     model, tok, config = build_model(args, device)
     loader = painting_loader(args.split, args, config, args.smoke or None)
@@ -269,6 +261,7 @@ def cmd_generate(args, device):
     json.dump(s, open(os.path.splitext(args.out)[0] + '_scores.json', 'w'), indent=1)
 
 
+# reference log-probs for every pair, computed once
 @torch.no_grad()
 def cmd_ref_logps(args, device):
     model, tok, config = build_model(args, device)
@@ -291,6 +284,7 @@ def cmd_ref_logps(args, device):
           f'chosen more likely in {(c > r).float().mean():.1%} of pairs')
 
 
+# DPO loss and logging stats
 def dpo_stats(pc, pr, rc, rr, beta):
     logits = beta * ((pc - pr) - (rc - rr))
     loss = -F.logsigmoid(logits)
@@ -305,6 +299,7 @@ def dpo_stats(pc, pr, rc, rr, beta):
     }
 
 
+# average DPO loss and stats over val pairs
 @torch.no_grad()
 def eval_pairs(model, tok, config, loader, ref, args, device):
     model.eval()
@@ -320,6 +315,7 @@ def eval_pairs(model, tok, config, loader, ref, args, device):
     return {k: round(v / n, 4) for k, v in tot.items()}
 
 
+# DPO training on the judge pairs, keeps the best val epoch
 def cmd_train(args, device):
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -332,6 +328,7 @@ def cmd_train(args, device):
         with open(log_path, 'a') as f:
             f.write(json.dumps(row) + '\n')
 
+    # load model and reference log-probs
     model, tok, config = build_model(args, device)
     saved = torch.load(args.ref)
     ref = saved['ref']
@@ -341,7 +338,7 @@ def cmd_train(args, device):
         print(f'WARNING: --ref was computed from {saved["checkpoint"]}, but the policy starts from '
               f'{os.path.abspath(args.checkpoint)}. They must be the same model.')
 
-    # Only the text decoder trains by default; text_encoder / fusion_encoder are unused for captioning.
+    # only the text decoder trains by default; text_encoder / fusion_encoder are unused for captioning.
     for name, p in model.named_parameters():
         p.requires_grad = name.startswith('text_decoder.') or (
             args.train_vision and name.startswith(('visual_encoder.', 'visn_fc.', 'visn_layer_norm.')))
@@ -349,6 +346,7 @@ def cmd_train(args, device):
     print(f'trainable params: {sum(p.numel() for p in params) / 1e6:.1f}M of '
           f'{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
 
+    # train/val pair loaders and val painting loader
     tf = test_transform(config['image_res'])
     train_pairs, file_of = load_pairs(args, 'train')
     val_pairs, _ = load_pairs(args, 'val')
@@ -362,6 +360,7 @@ def cmd_train(args, device):
                                  num_workers=args.workers, collate_fn=collate)
     val_img_loader = painting_loader('val', args, config, args.smoke or None)
 
+    # optimizer and lr schedule
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     total = math.ceil(len(train_loader) / args.accum) * args.epochs
     warm = max(1, int(args.warmup * total))
@@ -374,6 +373,7 @@ def cmd_train(args, device):
     print(f'{len(train_pairs)} train pairs, {len(val_pairs)} val pairs, {total} optimizer steps, '
           f'beta={args.beta} lr={args.lr} batch={args.batch}x{args.accum}')
 
+    # val DPO stats and caption scores
     def evaluate(epoch):
         row = {'epoch': epoch, **{'val_' + k: v for k, v in eval_pairs(model, tok, config, val_pair_loader, ref, args, device).items()}}
         caps = generate_captions(model, tok, val_img_loader, device)
@@ -383,14 +383,12 @@ def cmd_train(args, device):
         log(row)
         return row
 
-    # epoch -1 = the starting checkpoint. Its val DPO loss must be log 2 = 0.693 (policy == reference).
+    # epoch -1 = the starting checkpoint. val DPO loss must be log 2 = 0.693 (policy == reference)
     start = evaluate(-1)
     if abs(start['val_loss'] - math.log(2)) > 0.02:
         print(f'WARNING: starting val DPO loss is {start["val_loss"]:.3f}, expected 0.693. The reference '
               'log-probs do not match this checkpoint, so DPO results would be wrong.')
-    # Diversity rule: an epoch can only be picked if >= min_distinct % of its val captions are distinct.
-    # BLEU/CIDEr reward one generic caption for every painting, so CIDEr alone can pick a collapsed model.
-    # Smoke runs (tiny, barely trained) skip the rule so the plumbing can still be tested.
+    # diversity rule: only pick epochs with >= min_distinct % distinct val captions (CIDEr alone can pick a collapsed model)
     def eligible(row):
         return bool(args.smoke) or row['val_distinct'] >= args.min_distinct
     if not eligible(start):
@@ -403,6 +401,7 @@ def cmd_train(args, device):
         model.eval()  # dropout off (TRL default); gradients still flow
         t, run = time.time(), {}
         opt.zero_grad()
+        # DPO loss against the reference
         for i, (image, pids, chosen, rejected) in enumerate(train_loader):
             pc, pr = pair_logps(model, tok, config, image, chosen, rejected, args, device)
             rc = torch.tensor([ref[p][0] for p in pids], device=device)
@@ -422,6 +421,7 @@ def cmd_train(args, device):
                     n = i + 1
                     print(f'epoch {epoch} step {step}/{total} ' + ' '.join(f'{k} {v / n:.3f}' for k, v in run.items())
                           + f' lr {sched.get_last_lr()[0]:.2e} ({time.time() - t:.0f}s)', flush=True)
+        # save epoch if it is the best eligible one
         row = evaluate(epoch)
         if not eligible(row):
             print(f'  epoch {epoch} not eligible: {row["val_distinct"]}% distinct val captions < {args.min_distinct}%')
@@ -437,7 +437,7 @@ def cmd_train(args, device):
                'start_val_distinct': start['val_distinct'],
                'min_distinct': args.min_distinct,
                'beats_start': best_epoch is not None and bool(best > start['val_CIDEr'])}
-    # Write then rename: the notebook treats an existing summary.json as "run finished"
+    # write then rename: the notebook treats an existing summary.json as "run finished"
     tmp = os.path.join(args.out_dir, 'summary.json.tmp')
     with open(tmp, 'w') as f:
         json.dump(summary, f, indent=1)
